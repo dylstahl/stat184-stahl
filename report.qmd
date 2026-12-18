@@ -1,5 +1,472 @@
 ---
-title: "report"
-format: html
+title: "Have State College Winters Changed Since 1980?"
+author: "Dylan Stahl"
+date: today
+bibliography: references.bib
+format:
+  html:
+    toc: true
+    embed-resources: true
+  docx:
+    toc: true
+execute:
+  echo: true
+  warning: false
+  message: false
+editor: 
+  markdown: 
+    wrap: 72
 ---
 
+```{r}
+#| label: setup
+library(tidyverse)
+library(knitr)
+
+# Helper functions (welch_compare, trend_per_decade, format_p)
+source("R/functions.R")
+```
+
+## Introduction
+
+**Question.** Have State College winters (December to February) become
+warmer and less snowy since 1980? Also, does winter temperature move
+with the rise in atmospheric CO2 over the same years?
+
+This matters because winter weather shapes daily life for students and
+residents here, and a long local record lets us check a large claim (a
+warming climate) against data from where we live. I expected winters to
+be a little warmer and to have somewhat less snow, but I expected a lot
+of year-to-year noise. I will answer the question by building one row
+per winter, estimating the trend over time, comparing early and recent
+winters, and joining annual CO2 to see whether the two rise together.
+
+## Data
+
+Daily weather comes from NOAA's National Centers for Environmental
+Information (NCEI): the GHCN-Daily record for the State College station
+(USC00368449), requested through Climate Data Online [@noaa_ncei_ghcnd;
+@menne2012]. The station ID prefix "USC" marks a U.S. Cooperative
+Observer station, so the readings are made by a network of observers and
+then compiled by NOAA. Annual mean CO2 at Mauna Loa, Hawaii, comes from
+the NOAA Global Monitoring Laboratory [@noaa_gml_co2]; the file I
+downloaded was created on November 19, 2026. Both sources are free to
+use with citation. In the weather file, one row is one day at the
+station; in the CO2 file, one row is one calendar year.
+
+```{r}
+#| label: load-data
+# Raw files stay untouched in data/raw; all cleaning happens in code
+weather_raw <- read_csv("data/raw/state_college_data.csv")
+co2_raw <- read_table(
+  "data/raw/co2_data.txt",
+  comment = "#",
+  col_names = c("year", "co2_ppm", "uncertainty_ppm")
+)
+```
+
+The weather file has `r nrow(weather_raw)` rows and
+`r ncol(weather_raw)` columns (most are quality-flag columns I do not
+use), covering `r min(weather_raw$DATE)` to `r max(weather_raw$DATE)`.
+The CO2 file has `r nrow(co2_raw)` rows and `r ncol(co2_raw)` columns.
+@tbl-variables lists the variables I use.
+
+```{r}
+#| label: tbl-variables
+#| tbl-cap: "Variables used in the analysis."
+variable_table <- tribble(
+  ~Variable, ~Type, ~Units, ~Meaning,
+  "DATE", "date", "day", "Day of the observation",
+  "TMAX", "numeric", "\u00b0F", "Daily maximum temperature",
+  "TMIN", "numeric", "\u00b0F", "Daily minimum temperature",
+  "SNOW", "numeric", "inches", "New snowfall that day",
+  "winter_year", "integer", "year", "Winter label (December counts for next year)",
+  "mean_temp_f", "numeric", "\u00b0F", "(TMAX + TMIN) / 2; averaged over a winter",
+  "total_snow_in", "numeric", "inches", "Sum of daily SNOW over a winter",
+  "co2_ppm", "numeric", "ppm", "Mauna Loa annual mean CO2"
+)
+kable(variable_table)
+```
+
+What is missing: this is one station, so it describes one place and
+cannot speak for the whole region. I did not check for station moves or
+instrument changes, which can shift a long record. The CO2 file has no
+2026 value yet.
+
+```{r}
+#| label: glimpse-raw
+weather_raw |>
+  select(DATE, TMAX, TMIN, SNOW) |>
+  glimpse()
+glimpse(co2_raw)
+```
+
+## Wrangling
+
+**Step 1 (filter, mutate).** Keep December to February days, label each
+with a winter year (December belongs to the following year's winter) and
+compute a daily mean temperature. The file ends on December 1, 2026,
+which would be a one-day "2027" winter, so I drop it.
+
+```{r}
+#| label: filter-winter
+# Dec 1, 2026 would be an incomplete 2027 winter, so it is dropped
+weather_winter <- weather_raw |>
+  select(DATE, TMAX, TMIN, SNOW) |>
+  filter(month(DATE) %in% c(12, 1, 2)) |>
+  mutate(
+    winter_year = if_else(month(DATE) == 12, year(DATE) + 1, year(DATE)),
+    mean_temp_f = (TMAX + TMIN) / 2
+  ) |>
+  filter(winter_year <= 2026)
+```
+
+This keeps `r nrow(weather_winter)` of `r nrow(weather_raw)` rows (all
+other months and the stray December 2026 day removed).
+
+**Missing values.** I counted missing values before summarizing.
+
+```{r}
+#| label: check-missing
+missing_counts <- weather_winter |>
+  summarize(across(c(TMAX, TMIN, SNOW), \(x) sum(is.na(x))))
+missing_counts
+```
+
+There are no missing temperature or snowfall values in these winter
+days, so no days were removed. I deliberately do not use `na.rm = TRUE`
+below: if a gap ever appeared, the summaries would show `NA` instead of
+hiding it.
+
+**Step 2 (group_by, summarize).** Collapse days to one row per winter.
+
+```{r}
+#| label: summarize-winters
+winter_summary <- weather_winter |>
+  group_by(winter_year) |>
+  summarize(
+    n_days = n(),
+    mean_temp_f = mean(mean_temp_f),
+    total_snow_in = sum(SNOW),
+    .groups = "drop"
+  ) |>
+  # Winter 2026 and 2001-2005 are in neither comparison period
+  mutate(
+    period = case_when(
+      winter_year <= 2000 ~ "1981-2000",
+      winter_year >= 2006 & winter_year <= 2025 ~ "2006-2025"
+    )
+  )
+```
+
+**Step 3 (join).** Add the annual CO2 value for each winter, matching
+the winter year to the calendar year (the January and February of a
+winter fall in that year).
+
+```{r}
+#| label: join-co2
+winters_before_join <- nrow(winter_summary)
+winter_summary <- winter_summary |>
+  left_join(
+    co2_raw |> select(year, co2_ppm),
+    by = c("winter_year" = "year")
+  )
+```
+
+The join kept all `r winters_before_join` winters
+(`r nrow(winter_summary)` rows after, so none were lost or duplicated).
+`r sum(is.na(winter_summary$co2_ppm))` winter (2026) has no CO2 value,
+so it is left out of the CO2 analysis only.
+
+**Step 4 (pivot_longer).** Put temperature and snowfall in one long
+table so one figure can show both. **Functions.** `welch_compare()` and
+`trend_per_decade()` in `R/functions.R` are each used twice below (once
+for temperature, once for snowfall).
+
+```{r}
+#| label: pivot-long
+winter_long <- winter_summary |>
+  pivot_longer(
+    cols = c(mean_temp_f, total_snow_in),
+    names_to = "measure",
+    values_to = "value"
+  ) |>
+  mutate(
+    measure = factor(
+      measure,
+      levels = c("mean_temp_f", "total_snow_in"),
+      labels = c("Mean winter temperature (\u00b0F)", "Total winter snowfall (in)")
+    )
+  )
+glimpse(winter_summary)
+```
+
+## Exploring
+
+```{r}
+#| label: tbl-summary
+#| tbl-cap: "Winter temperature and snowfall by period (one row per winter)."
+summary_table <- winter_long |>
+  filter(!is.na(period)) |>
+  group_by(measure, period) |>
+  summarize(
+    n = n(),
+    mean = mean(value),
+    sd = sd(value),
+    median = median(value),
+    iqr = IQR(value),
+    .groups = "drop"
+  )
+kable(
+  summary_table,
+  digits = 1,
+  col.names = c("Measure", "Period", "Winters", "Mean", "SD", "Median", "IQR")
+)
+```
+
+```{r}
+#| label: overall-stats
+snow_max <- slice_max(winter_summary, total_snow_in, n = 1)
+
+# Rows are ordered early then recent, so [2] - [1] is recent minus early
+temp_means <- summary_table |>
+  filter(str_detect(measure, "temperature")) |>
+  pull(mean)
+snow_means <- summary_table |>
+  filter(str_detect(measure, "snowfall")) |>
+  pull(mean)
+```
+
+@tbl-summary shows recent winters averaged
+`r round(temp_means[2] - temp_means[1], 1)` °F warmer and had
+`r round(snow_means[1] - snow_means[2], 1)` fewer inches of snow than
+early winters, with similar spread in both periods. @fig-distributions
+shows the distribution of each winter variable. Winter temperature is
+roughly symmetric (overall mean
+`r round(mean(winter_summary$mean_temp_f), 1)` °F, median
+`r round(median(winter_summary$mean_temp_f), 1)` °F, SD
+`r round(sd(winter_summary$mean_temp_f), 1)` °F). Snowfall is
+right-skewed (mean `r round(mean(winter_summary$total_snow_in), 1)`
+inches versus median
+`r round(median(winter_summary$total_snow_in), 1)`), driven by a few
+snowy winters; the snowiest was `r snow_max$winter_year` with
+`r snow_max$total_snow_in` inches. I kept it because it is a real,
+plausible total, not an error.
+
+```{r}
+#| label: fig-distributions
+#| fig-cap: "Distribution of mean winter temperature and total winter snowfall, 1981-2026 (one value per winter). Source: NOAA NCEI GHCN-Daily, station USC00368449."
+#| fig-alt: "Two histograms. Mean winter temperature is bell-shaped, centered near 30 degrees Fahrenheit. Total winter snowfall is skewed right, with a peak near 20 inches and a few winters above 60 inches."
+#| fig-width: 6.5
+#| fig-height: 2.6
+ggplot(winter_long, aes(x = value)) +
+  geom_histogram(bins = 10, fill = "#0072B2", color = "white") +
+  facet_wrap(vars(measure), scales = "free_x", strip.position = "bottom") +
+  labs(x = NULL, y = "Number of winters") +
+  theme_minimal() +
+  theme(strip.placement = "outside")
+```
+
+## Analysis
+
+**Questions** (1) Is there a linear trend in winter
+mean temperature or snowfall over 1981-2026? (2) Do 2006-2025 winters
+differ in mean temperature or snowfall from 1981-2000 winters? For each,
+the null hypothesis is no change (slope = 0; equal means) and the
+alternative is that there is a change.
+
+**Does the method fit?** Each period has 20 winters, and winters are
+separate, which suits a Welch t-test (it does not assume equal
+variances). Temperature is roughly symmetric (@fig-distributions), so
+the test should be reliable. Snowfall is right-skewed, so its p-value
+and interval are only approximate with 20 winters per group.
+
+```{r}
+#| label: tbl-trend
+#| tbl-cap: "Linear trend over 1981-2026, change per decade with 95% CI."
+trend_results <- bind_rows(
+  trend_per_decade(winter_summary, "mean_temp_f"),
+  trend_per_decade(winter_summary, "total_snow_in")
+)
+kable(
+  trend_results,
+  digits = 3,
+  col.names = c(
+    "Variable", "Winters", "Change per decade", "CI low", "CI high", "p-value"
+  )
+)
+```
+
+```{r}
+#| label: tbl-welch
+#| tbl-cap: "Welch two-sample t-test, 2006-2025 minus 1981-2000, with 95% CI."
+welch_results <- bind_rows(
+  welch_compare(winter_summary, "mean_temp_f"),
+  welch_compare(winter_summary, "total_snow_in")
+)
+kable(
+  welch_results,
+  digits = 3,
+  col.names = c(
+    "Variable", "n early", "n recent", "Mean early", "Mean recent",
+    "Difference", "CI low", "CI high", "p-value"
+  )
+)
+```
+
+```{r}
+#| label: results-objects
+temp_trend <- filter(trend_results, variable == "mean_temp_f")
+snow_trend <- filter(trend_results, variable == "total_snow_in")
+temp_welch <- filter(welch_results, variable == "mean_temp_f")
+snow_welch <- filter(welch_results, variable == "total_snow_in")
+
+# Winter 2026 has no CO2 value, so it is dropped for this test only
+co2_winters <- filter(winter_summary, !is.na(co2_ppm))
+co2_test <- cor.test(co2_winters$mean_temp_f, co2_winters$co2_ppm)
+```
+
+**Temperature.** @tbl-trend shows winter temperature rose
+`r round(temp_trend$per_decade, 2)` °F per decade (95% CI
+`r round(temp_trend$ci_low, 2)` to `r round(temp_trend$ci_high, 2)`,
+`r format_p(temp_trend$p_value)`). We reject the null of no trend at the
+0.05 level: the data show a small but real warming. The interval shows
+how precisely the trend is estimated, not the range of individual
+winters. @tbl-welch gives a consistent direction: recent winters
+averaged `r round(temp_welch$difference, 2)` °F warmer (95% CI
+`r round(temp_welch$ci_low, 2)` to `r round(temp_welch$ci_high, 2)`,
+`r format_p(temp_welch$p_value)`), but this interval includes 0, so the
+two-period comparison alone is not conclusive. It uses only 40 of the 46
+winters, so it has less power than the trend.
+
+**Snowfall.** Snowfall changed by `r round(snow_trend$per_decade, 2)`
+inches per decade (95% CI `r round(snow_trend$ci_low, 2)` to
+`r round(snow_trend$ci_high, 2)`, `r format_p(snow_trend$p_value)`), and
+recent winters averaged `r round(abs(snow_welch$difference), 2)` inches
+less snow (`r format_p(snow_welch$p_value)`). Both intervals include 0,
+so we fail to reject the null: there is no clear evidence of a change in
+snowfall.
+
+**CO2.** Winter temperature and annual CO2 are positively correlated (r
+= `r round(co2_test$estimate, 2)`, 95% CI
+`r round(co2_test$conf.int[1], 2)` to
+`r round(co2_test$conf.int[2], 2)`, `r format_p(co2_test$p.value)`, n =
+`r nrow(co2_winters)`). This is association, not cause: CO2 rises
+steadily every year, so any variable that trends upward over time will
+correlate with it, and one station cannot separate the two.
+
+## Graphics
+
+@fig-boxplots compares early and recent winters. Recent winters are
+centered higher in temperature, but the boxes overlap a lot, which
+matches the inconclusive two-period test. The snowfall boxes overlap
+even more.
+
+```{r}
+#| label: fig-boxplots
+#| fig-cap: "Early (1981-2000) versus recent (2006-2025) winters. Winters 2001-2005 and 2026 are not shown. Source: NOAA NCEI GHCN-Daily, station USC00368449."
+#| fig-alt: "Side-by-side boxplots with points for each winter. In the temperature panel the recent winters sit slightly higher than the early winters. In the snowfall panel the two periods overlap heavily."
+#| fig-width: 6.5
+#| fig-height: 2.8
+winter_long |>
+  filter(!is.na(period)) |>
+  ggplot(aes(x = period, y = value, fill = period)) +
+  geom_boxplot(outlier.shape = NA, alpha = 0.7) +
+  geom_jitter(width = 0.1, size = 1, alpha = 0.6) +
+  facet_wrap(vars(measure), scales = "free_y", strip.position = "left") +
+  scale_fill_manual(values = c("#E69F00", "#0072B2")) +
+  labs(x = "Period", y = NULL, fill = "Period") +
+  theme_minimal() +
+  theme(strip.placement = "outside")
+```
+
+@fig-trend is the main finding. The line rises about
+`r round(temp_trend$per_decade, 1)` °F per decade, yet single winters
+swing by 10 °F or more, so one cold or warm winter says little about the
+trend.
+
+```{r}
+#| label: fig-trend
+#| fig-cap: "Mean winter temperature at State College by year, with linear trend and 95% confidence band. Source: NOAA NCEI GHCN-Daily, station USC00368449 (December-February; December counted toward the following year)."
+#| fig-alt: "Scatterplot of mean winter temperature from 1981 to 2026 with an upward sloping trend line. The warmest winter is labeled. Points vary widely around the line."
+#| fig-width: 6.5
+#| fig-height: 3.2
+warmest <- slice_max(winter_summary, mean_temp_f, n = 1)
+ggplot(winter_summary, aes(x = winter_year, y = mean_temp_f)) +
+  geom_point(color = "grey40") +
+  geom_smooth(method = "lm", color = "#0072B2", fill = "#0072B2", alpha = 0.2) +
+  geom_point(data = warmest, color = "#D55E00", size = 3) +
+  annotate(
+    "text", x = warmest$winter_year + 1, y = warmest$mean_temp_f,
+    label = paste0("Warmest: ", warmest$winter_year), hjust = 0,
+    color = "#D55E00"
+  ) +
+  annotate(
+    "text", x = 1981, y = 22.5, hjust = 0, color = "#0072B2",
+    label = paste0(
+      "Trend: +", round(temp_trend$per_decade, 2), " \u00b0F per decade"
+    )
+  ) +
+  labs(
+    title = paste0(
+      "State College winters have warmed about ",
+      round(temp_trend$per_decade, 1), " \u00b0F per decade"
+    ),
+    x = "Winter (year of January and February)",
+    y = "Mean winter temperature (\u00b0F)"
+  ) +
+  theme_minimal()
+```
+
+@fig-co2 shows winter temperature against CO2, colored by decade. Both
+rise together, but the points are scattered, and the pattern mostly
+reflects that both change over time.
+
+```{r}
+#| label: fig-co2
+#| fig-cap: "Mean winter temperature versus Mauna Loa annual mean CO2, colored by decade (winter 2026 omitted, no CO2 value). Sources: NOAA NCEI GHCN-Daily; NOAA GML."
+#| fig-alt: "Scatterplot of mean winter temperature against CO2 in parts per million, with points colored by decade. Temperature tends to be higher at higher CO2, with a lot of scatter."
+#| fig-width: 6.5
+#| fig-height: 3
+co2_winters |>
+  mutate(decade = factor(paste0(floor(winter_year / 10) * 10, "s"))) |>
+  ggplot(aes(x = co2_ppm, y = mean_temp_f, color = decade)) +
+  geom_point(size = 2) +
+  scale_color_viridis_d() +
+  labs(
+    x = "Annual mean CO2 at Mauna Loa (ppm)",
+    y = "Mean winter temperature (\u00b0F)",
+    color = "Decade"
+  ) +
+  theme_minimal()
+```
+
+## Conclusion
+
+State College winters have warmed: the trend is
+`r round(temp_trend$per_decade, 2)` °F per decade
+(`r format_p(temp_trend$p_value)`), though the comparison between early
+and new data alone was not exactly conclusive, so I am sure of a small
+warming. I found no clear change in snowfall. Winter temperature and CO2
+are positively correlated, but this shows association, not cause.
+
+**Limitations.** (1) One station, so the result may not hold elsewhere,
+and I did not check for station moves or instrument changes. (2) Winter
+mean temperature is the average of daily highs and lows, and snowfall is
+very variable, so 46 winters may be too few to detect a change.
+
+**Next step.** With more time I would add nearby stations and use a
+model that handles the shared time trend before judging CO2.
+
+## AI Use
+
+Dylan Stahl used Claude (Anthropic) to plan the project, help with
+helper functions, create reference page, and adjust graph visuals to be
+more visually appealing than I could make.
+
+## References
+
+Data sources and software are cited below; the code is original (written
+with some AI assistance, see AI Use). Main R packages: tidyverse
+[@wickham2019], ggplot2 [@wickham2016] and knitr [@xie2015], in R
+[@rcore].
